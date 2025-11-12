@@ -1,3 +1,4 @@
+import 'dotenv/config';
 import { type BaseAdapter } from '@bull-board/api/dist/src/queueAdapters/base'
 import {
   BullAdapter,
@@ -16,21 +17,20 @@ import express, {
   type Response
 } from 'express'
 import session from 'express-session'
+import IORedis from 'ioredis'
 import morgan from 'morgan'
 import passport from 'passport'
 import { Strategy } from 'passport-local'
 import path from 'path'
 import { handleBasePath, handleRoutePath } from './utils/base-path/base-path'
-import { splitQueueList } from './utils/split-queue-list/split-queue-list'
 
 const environments = {
-  port: process.env.PORT || 4000,
-  queuePrefix: process.env.QUEUE_PREFIX,
-  queueNames: process.env.QUEUE_NAMES || '',
-  redisPort: parseInt(process.env.REDIS_PORT || '6379'),
-  redisHost: process.env.REDIS_HOST || 'localhost',
-  redisUsername: process.env.REDIS_USERNAME || 'default',
-  redisPassword: process.env.REDIS_PASSWORD || '',
+  port: parseInt(process.env.PORT ?? '4000', 10),
+  redisPort: parseInt(process.env.REDIS_PORT ?? '6379', 10),
+  queuePrefix: process.env.QUEUE_PREFIX ?? '',
+  redisHost: process.env.REDIS_HOST ?? 'localhost',
+  redisUsername: process.env.REDIS_USERNAME,
+  redisPassword: process.env.REDIS_PASSWORD,
   basePath: process.env.BASE_PATH || '/',
 
   // auth
@@ -46,21 +46,153 @@ const redisOptions: ConnectionOptions = {
   password: environments.redisPassword
 }
 
-const createQueue3 = (name: string): Queue3.Queue<any> =>
+const createRedisClient = (): IORedis => {
+  return new IORedis({
+    host: environments.redisHost,
+    port: environments.redisPort,
+    username: environments.redisUsername,
+    password: environments.redisPassword,
+    retryStrategy: () => null, // Disable auto-retry for connection testing
+    maxRetriesPerRequest: 1
+  })
+}
+
+const testRedisConnection = async (redis: IORedis): Promise<void> => {
+  try {
+    await redis.ping()
+  } catch (error) {
+    throw new Error(`Redis connection failed: ${error instanceof Error ? error.message : String(error)}`)
+  }
+}
+
+const createQueue3 = (name: string, prefix?: string): Queue3.Queue<any> =>
   new Queue3(name, {
     redis: redisOptions,
-    prefix: environments.queuePrefix
+    prefix: prefix || undefined
   })
 
-const createQueueMQ = (name: string): QueueMQ<any, any, string> =>
+const createQueueMQ = (name: string, prefix?: string): QueueMQ<any, any, string> =>
   new QueueMQ(name, {
     connection: redisOptions,
-    prefix: environments.queuePrefix
+    prefix: prefix || undefined
   })
+
+const discoverQueues = async (): Promise<{ queues: string[], discoveredPrefix?: string }> => {
+  const redis = createRedisClient()
+  const queueNames = new Set<string>()
+  const queueSuffixes = ['meta', 'id', 'active', 'waiting', 'completed', 'failed', 'delayed', 'paused']
+  let discoveredPrefix: string | undefined = undefined
+
+  try {
+    // Test connection first
+    await testRedisConnection(redis)
+
+    // Determine prefix to use
+    let prefix = ''
+    const hasExplicitPrefix = environments.queuePrefix && environments.queuePrefix.length > 0
+
+    if (hasExplicitPrefix) {
+      // Use the explicitly provided prefix
+      prefix = `${environments.queuePrefix}:`
+    } else {
+      // Auto-discover prefix by trying common patterns
+      const commonPrefixes = ['bull:', 'bullmq:', '']
+
+      for (const testPrefix of commonPrefixes) {
+        const pattern = testPrefix ? `${testPrefix}*:*` : '*:*'
+        let cursor = '0'
+        let foundValidQueue = false
+
+        do {
+          const [nextCursor, keys] = await redis.scan(
+            cursor,
+            'MATCH',
+            pattern,
+            'COUNT',
+            100
+          )
+          cursor = nextCursor
+
+          // If we find keys matching this pattern, check if they're valid queue keys
+          for (const key of keys) {
+            let keyToParse = key
+            if (testPrefix && key.startsWith(testPrefix)) {
+              keyToParse = key.substring(testPrefix.length)
+            }
+
+            const parts = keyToParse.split(':')
+            if (parts.length >= 2) {
+              const suffix = parts[1]
+              if (queueSuffixes.includes(suffix)) {
+                prefix = testPrefix
+                // Store the prefix without colon for Bull/BullMQ (they expect 'bull', not 'bull:')
+                discoveredPrefix = testPrefix ? testPrefix.slice(0, -1) : undefined
+                foundValidQueue = true
+                break
+              }
+            }
+          }
+
+          if (foundValidQueue) break
+        } while (cursor !== '0')
+
+        if (foundValidQueue) break
+      }
+    }
+
+    // Now scan with the discovered or provided prefix
+    const pattern = prefix ? `${prefix}*:*` : '*:*'
+    let cursor = '0'
+
+    do {
+      const [nextCursor, keys] = await redis.scan(
+        cursor,
+        'MATCH',
+        pattern,
+        'COUNT',
+        1000
+      )
+      cursor = nextCursor
+
+      for (const key of keys) {
+        // Extract queue name from key pattern: {prefix}:{queueName}:{suffix}
+        let keyToParse = key
+
+        // Remove prefix if it exists
+        if (prefix && key.startsWith(prefix)) {
+          keyToParse = key.substring(prefix.length)
+        }
+
+        const parts = keyToParse.split(':')
+
+        // Key should have format: queueName:suffix
+        if (parts.length >= 2) {
+          const queueName = parts[0]
+          const suffix = parts[1]
+
+          // Bull/BullMQ queues have specific suffixes
+          if (queueSuffixes.includes(suffix)) {
+            queueNames.add(queueName)
+          }
+        }
+      }
+    } while (cursor !== '0')
+
+    await redis.quit()
+  } catch (error) {
+    await redis.quit()
+    throw error
+  }
+
+  return {
+    queues: Array.from(queueNames).sort(),
+    discoveredPrefix
+  }
+}
 
 const authMiddleware =
   () => (req: Request, _res: Response, next: NextFunction) => {
-    if (!environments.authRequire || req.path.endsWith('/healthcheck')) {
+    if (!environments.authRequire || req.path.endsWith('/health')) {
       next()
       return
     }
@@ -75,16 +207,62 @@ const run = async (): Promise<void> => {
 
   console.log('Redis')
   console.log(`- redis://${environments.redisHost}:${environments.redisPort}`)
-  console.log(`- Username: ${environments.redisUsername}`)
+  console.log(`- username: ${environments.redisUsername}`)
   console.log(
-    `- Password: ${environments.redisPassword ? '******' : '<empty>'}`
+    `- password: ${environments.redisPassword ? '******' : '<empty>'}`
   )
 
   console.log('Configs')
   console.log(`- Auth required?: ${String(environments.authRequire)}`)
-  console.log(`- Api base path: ${environments.basePath}`)
-  console.log(`- Prefix: ${String(environments.queuePrefix)}`)
-  console.log(`- Queues: ${environments.queueNames}`)
+  console.log(`- API Base Path: ${environments.basePath}`)
+  console.log(`- Prefix: ${environments.queuePrefix || '<auto-detect>'}`)
+
+  // Test Redis connection before proceeding
+  console.log('\nTesting Redis connection...')
+  const testRedis = createRedisClient()
+  try {
+    await testRedisConnection(testRedis)
+    console.log(styles.green('✓ Redis connection successful'))
+    await testRedis.quit()
+  } catch (error) {
+    await testRedis.quit()
+    console.error(styles.red('✗ Redis connection failed:'), error)
+    throw new Error(
+      `Cannot connect to Redis at ${environments.redisHost}:${environments.redisPort}. Please check your Redis configuration.`
+    )
+  }
+
+  let queuesList: string[]
+  let effectivePrefix: string | undefined = environments.queuePrefix || undefined
+
+  console.log('\nDiscovering queues from Redis...')
+  try {
+    const discoveryResult = await discoverQueues()
+    queuesList = discoveryResult.queues
+
+    // Use discovered prefix if one was found and no prefix was explicitly set
+    if (discoveryResult.discoveredPrefix !== undefined && !environments.queuePrefix) {
+      effectivePrefix = discoveryResult.discoveredPrefix
+      console.log(`✓ Auto-discovered prefix: ${effectivePrefix}`)
+    } else if (environments.queuePrefix) {
+      console.log(`✓ Using provided prefix: ${environments.queuePrefix}`)
+    } else {
+      console.log(`✓ No prefix detected (queues without prefix)`)
+    }
+
+    if (queuesList.length === 0) {
+      console.log(styles.yellow('⚠ Warning: No queues found in Redis. The dashboard will start but no queues will be displayed.'))
+      console.log(styles.yellow('  Make sure queues exist in Redis with the correct prefix configuration.'))
+    } else {
+      console.log(`✓ Discovered ${queuesList.length} queue(s): ${queuesList.join(', ')}`)
+    }
+  } catch (error) {
+    console.error(styles.red('✗ Failed to discover queues:'), error)
+    throw new Error(
+      'Queue discovery failed. Ensure Redis is accessible and contains queue keys.'
+    )
+  }
+
   console.log('')
 
   const app = express()
@@ -92,13 +270,11 @@ const run = async (): Promise<void> => {
   const queueBullList: Array<Queue3.Queue<any>> = []
   const queueBullMqList: Array<QueueMQ<any, any, string>> = []
 
-  const queuesList = splitQueueList(environments.queueNames)
-
-  for await (const queueName of queuesList) {
+  for (const queueName of queuesList) {
     console.log(`Creating processor to queue: "${queueName}"`)
 
-    const queueBull = createQueue3(queueName)
-    const queueBullMq = createQueueMQ(queueName)
+    const queueBull = createQueue3(queueName, effectivePrefix)
+    const queueBullMq = createQueueMQ(queueName, effectivePrefix)
 
     queueBullList.push(queueBull)
     queueBullMqList.push(queueBullMq)
@@ -212,23 +388,13 @@ const run = async (): Promise<void> => {
     serverAdapter.getRouter()
   )
 
-  app.use('/healthcheck', (_req, res) => {
+  app.use('/health', (_req, res) => {
     res.send({ status: 'healthy' })
   })
 
   app.listen(environments.port, () => {
     console.log(`Running on ${environments.port}...`)
     console.log(`For the UI, open http://localhost:${environments.port}`)
-    console.log(`Make sure Redis is running on port ${environments.redisPort}`)
-    console.log('')
-    console.log('To populate the queue, run:')
-    console.log(
-      `  curl http://localhost:${environments.port}/add?title=Example`
-    )
-    console.log('To populate the queue with custom options (opts), run:')
-    console.log(
-      `  curl http://localhost:${environments.port}/add?title=Test&opts[delay]=10`
-    )
   })
 }
 

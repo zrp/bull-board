@@ -1,45 +1,45 @@
 # DEVELOPMENT
-FROM node:18.12-alpine AS development
+FROM oven/bun:alpine AS development
 
 WORKDIR /app/
 
-COPY --chown=node:node package*.json src/* ./
+COPY --chown=bun:bun package*.json src/* ./
 
-RUN npm ci
+RUN bun install --frozen-lockfile
 
-COPY --chown=node:node . .
+COPY --chown=bun:bun . .
 
-USER node
+USER bun
 
 # BUILD
-FROM node:18.12-alpine AS build
+FROM oven/bun:alpine AS build
 
 WORKDIR /app/
 
-COPY --chown=node:node package*.json ./
-COPY --chown=node:node --from=development /app/node_modules ./node_modules
-COPY --chown=node:node . .
+COPY --chown=bun:bun package*.json ./
+COPY --chown=bun:bun --from=development /app/node_modules ./node_modules
+COPY --chown=bun:bun . .
 
-RUN npm run build
+RUN bun run build
 
 ARG NODE_ENV=production
 ENV NODE_ENV=${NODE_ENV}
 
-RUN npm ci --omit=dev && npm cache clean --force
+RUN bun install --production --frozen-lockfile
 
-USER node
+USER bun
 
 # PRODUCTION
-FROM node:18.12-alpine AS production
+FROM oven/bun:alpine AS production
 
 WORKDIR /app/
 
-COPY --chown=node:node --from=build /app/dist ./
-COPY --chown=node:node --from=build /app/node_modules ./node_modules
-COPY --chown=node:node --from=build /app/src/views ./views
+COPY --chown=bun:bun --from=build /app/dist ./
+COPY --chown=bun:bun --from=build /app/node_modules ./node_modules
+COPY --chown=bun:bun --from=build /app/src/views ./views
 
 EXPOSE 4000
 
 ARG color=auto
 
-ENTRYPOINT ["node", "index.js"]
+ENTRYPOINT ["bun", "index.js"]
